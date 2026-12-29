@@ -1,0 +1,81 @@
+//! A vector for each line of a file, or how well each line answers a question.
+//!
+//!   embed LIBRARY MODEL FILE                  one line of numbers per line: mean pooled, of length 1
+//!   embed LIBRARY MODEL FILE QUESTION         one number per line, from 0 to 1
+//!
+//! LIBRARY is ONNX Runtime's. MODEL is a folder with tokenizer.json and onnx/model_quantized.onnx, such as
+//! Xenova/all-MiniLM-L6-v2 for vectors and Xenova/ms-marco-MiniLM-L-6-v2 for questions.
+import onnx
+import std.env
+import std.fs
+import std.io
+import std.math
+import std.strings
+import std.utf8
+import tokenizer
+
+type Bert = { tokens: tokenizer.Tokenizer, model: onnx.Model, output: String }
+
+fn open(folder: String) -> Result[Bert, String] uses fs {
+    let tokens = tokenizer.from_json(fs.read("{folder}/tokenizer.json".bytes())?, 512)?
+    let model = onnx.open("{folder}/onnx/model_quantized.onnx", 1)?
+    let (_, outputs) = model.ports()?
+    Ok(Bert(tokens, model, outputs[0].name))
+}
+
+fn wide(xs: List[u32]) -> onnx.Tensor {
+    let mut out: List[i64] = List.new()
+    for x in xs { out.push(x as i64) }
+    onnx.ints(List[1, xs.len() as i64], out)
+}
+
+impl Bert {
+    fn run(self, e: tokenizer.Encoding) -> Result[List[f32], String] {
+        let mask = onnx.ints(List[1, e.ids.len() as i64], List.filled(1, e.ids.len()))
+        let inputs = List[("input_ids", wide(e.ids)), ("attention_mask", mask), ("token_type_ids", wide(e.types))]
+        Ok(self.model.run(inputs, List[self.output])?[0].to_floats())
+    }
+
+    // The mean of the tokens' vectors, made 1 long.
+    fn vector(self, text: String) -> Result[List[f32], String] {
+        let e = self.tokens.encode(text)
+        let out = self.run(e)?
+        let dim = out.len() / e.ids.len()
+        let mut sum: List[f32] = List.filled(0.0f32, dim)
+        let mut at: usize = 0
+        while at < out.len() {
+            for k in 0..dim { sum[k] += out[at + k] }
+            at += dim
+        }
+        let mut square = 0.0f32
+        for x in sum { square += x * x }
+        let length = square.sqrt()
+        if length > 0.0f32 {
+            for k in 0..dim { sum[k] = sum[k] / length }
+        }
+        Ok(sum)
+    }
+
+    fn score(self, question: String, text: String) -> Result[f32, String] {
+        let logit = self.run(self.tokens.encode_pair(question, text))?[0]
+        Ok(1.0f32 / (1.0f32 + (-logit).exp()))
+    }
+}
+
+fn main() -> Result[(), String] uses io, fs, ffi {
+    let mut args: List[String] = List.new()
+    for a in env.args() { args.push(utf8.lossy(a)) }
+    if args.len() < 4 { return Err(String.from("embed LIBRARY MODEL FILE [QUESTION]")) }
+    onnx.load(args[1])?
+    let bert = open(args[2])?
+    for line in strings.lines(utf8.lossy(fs.read(args[3].bytes())?)) {
+        if args.len() > 4 {
+            print(bert.score(args[4], line)?)
+        } else {
+            let mut shown: List[String] = List.new()
+            for x in bert.vector(line)? { shown.push("{x}") }
+            print(strings.join(shown, " "))
+        }
+    }
+    Ok(())
+}

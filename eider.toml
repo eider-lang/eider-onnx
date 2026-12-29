@@ -1,0 +1,10 @@
+[package]
+name = "onnx"
+version = "0.11.0"
+eider = "0.11"
+description = "Run ONNX models with ONNX Runtime, loaded when the program starts"
+
+# c/eider_onnx.c, which scripts/build.sh makes into target/libeider_onnx.a. ONNX Runtime itself is not linked.
+[ffi]
+symbols = ["eider_onnx_load", "eider_onnx_open", "eider_onnx_describe", "eider_onnx_run", "eider_onnx_size", "eider_onnx_take", "eider_onnx_close"]
+libs = ["eider_onnx", "dl"]

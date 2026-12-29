@@ -1,0 +1,250 @@
+//! onnx: run ONNX models with ONNX Runtime.
+//!
+//! ```eider,ignore
+//! import onnx
+//!
+//! fn main() -> Result[(), String] uses io, fs, ffi {
+//!     onnx.load("/usr/lib/libonnxruntime.so.1")?
+//!     let model = onnx.open("add.onnx", 1)?
+//!     let x = onnx.floats(List[2], List[1.0f32, 2.0f32])
+//!     let y = onnx.floats(List[2], List[10.0f32, 20.0f32])
+//!     let out = model.run(List[("x", x), ("y", y)], List["sum"])?
+//!     print(out[0].to_floats())        // [11.0, 22.0]
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ONNX Runtime is not part of the program: `load` opens its shared library, 1.16 or later, once for the process. A
+//! program that never calls it runs without one.
+//!
+//! **Usage data.** Official builds of ONNX Runtime send usage data to Microsoft unless told not to. `load` tells them not
+//! to, by setting ORT_DISABLE_TELEMETRY=1 in the process's environment if it is not set already.
+//!
+//! A Model may be given to any number of tasks. They all use the one that is loaded, and may run it at the same time;
+//! it is freed when the last of them is done with it. A run keeps the thread it is on until it has finished, so a server
+//! should not start more of them at once than it has cores to spare.
+
+extern "c" fn eider_onnx_load(path: List[u8], inout err: List[u8]) -> i64 uses fs
+extern "c" fn eider_onnx_open(path: List[u8], threads: i32, inout err: List[u8]) -> i64 uses fs
+extern "c" fn eider_onnx_describe(model: i64, inout err: List[u8]) -> i64
+extern "c" fn eider_onnx_run(model: i64, request: List[u8], inout err: List[u8]) -> i64
+extern "c" fn eider_onnx_size(answer: i64) -> i64
+extern "c" fn eider_onnx_take(answer: i64, inout out: List[u8])
+extern "c" fn eider_onnx_close(model: i64)
+
+import std.math
+import std.strings
+import std.utf8
+
+/// What a tensor's numbers are. The values are ONNX's own.
+pub const FLOAT: i64 = 1
+pub const UINT8: i64 = 2
+pub const INT8: i64 = 3
+pub const INT32: i64 = 6
+pub const INT64: i64 = 7
+pub const BOOL: i64 = 9
+pub const FLOAT16: i64 = 10
+pub const DOUBLE: i64 = 11
+
+/// Numbers in a shape. `data` is their bytes, little-endian, the last dimension's next to each other. `floats` and
+/// `ints` make one; for other types fill it in directly.
+pub type Tensor = { kind: i64, shape: List[i64], data: List[u8] }
+
+/// An input or output of a model. A dimension that is not fixed is -1. One that is not a tensor has kind 0.
+pub type Port = { name: String, kind: i64, shape: List[i64] }
+
+/// A model that is ready to run. Make it with `open`.
+pub type Model = { number: i64, own: Mutex[Closer] }
+
+/// What the copies of a Model share, so that it is closed once. Not something to make by hand.
+pub type Closer = { number: i64 }
+
+impl Drop for Closer {
+    fn drop(inout self) uses ffi { unsafe { eider_onnx_close(self.number) } }
+}
+
+/// The same model, not a second one.
+impl Copy for Model {
+    fn copy(self) -> Model { Model(self.number, self.own) }
+}
+
+fn no_error() -> List[u8] { List.filled(0, 1024) }
+
+// What C gave back, or the message it left.
+fn check(r: i64, err: List[u8]) -> Result[i64, String] {
+    if r >= 0 { return Ok(r) }
+    let mut n: usize = 0
+    while n < err.len() && err[n] != 0 { n += 1 }
+    Err(utf8.lossy(err.slice(0, n)))
+}
+
+/// Load the ONNX Runtime library at `path`. Loading the same one again does nothing; another one is an error.
+/// Call it before starting other tasks, because it may change the environment (above).
+pub fn load[A: strings.Text](path: A) -> Result[(), String] uses fs, ffi {
+    let mut err = no_error()
+    let r = unsafe { eider_onnx_load(path.text().bytes(), inout err) }
+    check(r, err)?
+    Ok(())
+}
+
+/// Read a model from a file. One run of it uses `threads` threads; 0 is one per core. With 1 it uses the caller's only.
+pub fn open[A: strings.Text](path: A, threads: i32) -> Result[Model, String] uses fs, ffi {
+    if threads < 0 { return Err("a model cannot have {threads} threads") }
+    let mut err = no_error()
+    let r = unsafe { eider_onnx_open(path.text().bytes(), threads, inout err) }
+    let number = check(r, err)?
+    Ok(Model(number, Mutex.new(Closer(number))))
+}
+
+// What goes to C and comes back is a row of parts, each filled up with zeros to a multiple of 8 bytes: numbers of 8
+// bytes, and texts and data, each after its length. A tensor is its kind, the number of dimensions, the dimensions, and
+// its data. A name that goes to C ends with a zero, which its length counts.
+
+fn put_number(inout out: List[u8], n: i64) {
+    let mut i: i64 = 0
+    while i < 64 {
+        out.push(((n >> i) & 255) as u8)
+        i += 8
+    }
+}
+
+fn put_bytes(inout out: List[u8], b: List[u8]) {
+    put_number(inout out, b.len() as i64)
+    out.extend(b)
+    while out.len() % 8 != 0 { out.push(0) }
+}
+
+fn put_name(inout out: List[u8], name: String) {
+    let mut b = name.bytes()
+    b.push(0)
+    put_bytes(inout out, b)
+}
+
+type Reader = { from: List[u8], at: usize }
+
+impl Reader {
+    fn number(inout self) -> i64 {
+        let mut n: i64 = 0
+        let mut i: usize = 8
+        while i > 0 {
+            i -= 1
+            n = (n << 8) | (self.from[self.at + i] as i64)
+        }
+        self.at += 8
+        n
+    }
+
+    fn bytes(inout self) -> List[u8] {
+        let n = self.number() as usize
+        let b = self.from.slice(self.at, self.at + n)
+        self.at += (n + 7) / 8 * 8
+        b
+    }
+
+    fn kind_and_shape(inout self) -> (i64, List[i64]) {
+        let kind = self.number()
+        let dims = self.number()
+        let mut shape: List[i64] = List.new()
+        for _ in 0..dims { shape.push(self.number()) }
+        (kind, shape)
+    }
+
+    fn ports(inout self) -> List[Port] {
+        let n = self.number()
+        let mut out: List[Port] = List.new()
+        for _ in 0..n {
+            let name = utf8.lossy(self.bytes())
+            let (kind, shape) = self.kind_and_shape()
+            out.push(Port(name, kind, shape))
+        }
+        out
+    }
+}
+
+fn answer(number: i64) -> Reader uses ffi {
+    let n = unsafe { eider_onnx_size(number) }
+    let mut b: List[u8] = List.filled(0, n as usize)
+    unsafe { eider_onnx_take(number, inout b) }
+    Reader(b, 0)
+}
+
+impl Model {
+    /// The inputs and the outputs.
+    fn ports(self) -> Result[(List[Port], List[Port]), String] uses ffi {
+        let mut err = no_error()
+        let r = unsafe { eider_onnx_describe(self.number, inout err) }
+        let mut a = answer(check(r, err)?)
+        let inputs = a.ports()
+        let outputs = a.ports()
+        Ok((inputs, outputs))
+    }
+
+    /// Give each input by its name, and get the outputs that are named, in that order.
+    fn run[A: strings.Text, B: strings.Text](self, inputs: List[(A, Tensor)], outputs: List[B]) -> Result[List[Tensor], String] uses ffi {
+        let mut request: List[u8] = List.new()
+        put_number(inout request, inputs.len() as i64)
+        for (name, t) in inputs {
+            put_name(inout request, name.text())
+            put_number(inout request, t.kind)
+            put_number(inout request, t.shape.len() as i64)
+            for d in t.shape { put_number(inout request, d) }
+            put_bytes(inout request, t.data)
+        }
+        put_number(inout request, outputs.len() as i64)
+        for name in outputs { put_name(inout request, name.text()) }
+        let mut err = no_error()
+        let r = unsafe { eider_onnx_run(self.number, request, inout err) }
+        let mut a = answer(check(r, err)?)
+        let n = a.number()
+        let mut out: List[Tensor] = List.new()
+        for _ in 0..n {
+            let (kind, shape) = a.kind_and_shape()
+            out.push(Tensor(kind, shape, a.bytes()))
+        }
+        Ok(out)
+    }
+}
+
+/// A tensor of floats. There must be as many as the shape says, which `run` checks.
+pub fn floats(shape: List[i64], values: List[f32]) -> Tensor {
+    let mut data: List[u8] = List.new()
+    for v in values {
+        let b = v.to_bits()
+        data.push((b & 255) as u8)
+        data.push(((b >> 8) & 255) as u8)
+        data.push(((b >> 16) & 255) as u8)
+        data.push((b >> 24) as u8)
+    }
+    Tensor(FLOAT, shape, data)
+}
+
+/// A tensor of 64-bit integers.
+pub fn ints(shape: List[i64], values: List[i64]) -> Tensor {
+    let mut data: List[u8] = List.new()
+    for v in values { put_number(inout data, v) }
+    Tensor(INT64, shape, data)
+}
+
+impl Tensor {
+    /// The numbers of a tensor of floats. It stops the program if the tensor is of another kind.
+    fn to_floats(self) -> List[f32] {
+        if self.kind != FLOAT { panic("not a tensor of floats") }
+        let d = self.data
+        let mut out: List[f32] = List.new()
+        let mut i: usize = 0
+        while i < d.len() {
+            out.push(f32.from_bits((d[i] as u32) | ((d[i + 1] as u32) << 8) | ((d[i + 2] as u32) << 16) | ((d[i + 3] as u32) << 24)))
+            i += 4
+        }
+        out
+    }
+
+    /// The numbers of a tensor of 64-bit integers. It stops the program if the tensor is of another kind.
+    fn to_ints(self) -> List[i64] {
+        if self.kind != INT64 { panic("not a tensor of 64-bit integers") }
+        let mut r = Reader(self.data, 0)
+        let mut out: List[i64] = List.new()
+        while r.at < r.from.len() { out.push(r.number()) }
+        out
+    }
+}

@@ -1,0 +1,5 @@
+# Changelog
+
+## 0.11.0
+
+First version, for Eider 0.11. Loads ONNX Runtime 1.16 or later when the program runs, opens models, and runs them from any number of tasks.

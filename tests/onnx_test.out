@@ -1,0 +1,29 @@
+too early: ONNX Runtime is not loaded
+no library: refused
+not a library: refused
+another library: another ONNX Runtime is loaded already
+no model: refused
+not a model: refused
+threads: a model cannot have -1 threads
+input x 1 [-1, 2]
+input y 1 [-1, 2]
+output sum 1 [-1, 2]
+output shape 7 [2]
+7 [2] [2, 2]
+1 [2, 2] [11.0, 22.5, 27.0, 0.3]
+[0, 2]
+a wrong name: refused
+a missing input: refused
+a wrong output: refused
+a wrong type: refused
+a wrong shape: refused
+too little data: an input's data does not fill its shape
+a negative shape: an input has a wrong shape
+a huge shape: an input has a wrong shape
+an unknown type: an input has a type that is not supported
+33 dimensions: an input has too many dimensions
+an empty name: input name cannot be empty
+8
+text: an input has a type that is not supported
+a number that names nothing: the model is closed
+8 tasks, 200 runs each, 0 wrong

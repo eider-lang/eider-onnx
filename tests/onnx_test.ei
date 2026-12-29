@@ -1,0 +1,92 @@
+// Needs ONNXRUNTIME, the path of ONNX Runtime's shared library (scripts/test.sh).
+import core.sys
+import onnx
+import std.env
+import std.utf8
+
+fn said[T](what: str, r: Result[T, String]) uses io {
+    match r {
+        Ok(_) => print("FAIL {what}: no error")
+        Err(e) => print("{what}: {e}")
+    }
+}
+
+// The first line's start: the rest has ONNX Runtime's own words and paths.
+fn fails[T](what: str, r: Result[T, String]) uses io {
+    match r {
+        Err(e) if e.len() > 0 => print("{what}: refused")
+        Err(_) => print("FAIL {what}: no reason")
+        Ok(_) => print("FAIL {what}: no error")
+    }
+}
+
+fn one_byte() -> List[u8] { List.filled(1, 1) }
+
+fn pair(a: f32, b: f32) -> onnx.Tensor { onnx.floats(List[1, 2], List[a, b]) }
+
+fn main() -> Result[(), String] uses io, fs, ffi, threads {
+    said("too early", onnx.open("tests/data/add.onnx", 1))
+    fails("no library", onnx.load("tests/data/none.so"))
+    fails("not a library", onnx.load("tests/data/add.onnx"))
+    let library = utf8.lossy(env.get(sys.lit("ONNXRUNTIME")).unwrap())
+    onnx.load(library)?
+    onnx.load(library)?
+    said("another library", onnx.load("libother.so"))
+    fails("no model", onnx.open("tests/data/none.onnx", 1))
+    fails("not a model", onnx.open("tests/onnx_test.ei", 1))
+    said("threads", onnx.open("tests/data/add.onnx", -1))
+
+    let model = onnx.open("tests/data/add.onnx", 1)?
+    let (inputs, outputs) = model.ports()?
+    for p in inputs { print("input {p.name} {p.kind} {p.shape}") }
+    for p in outputs { print("output {p.name} {p.kind} {p.shape}") }
+    let x = onnx.floats(List[2, 2], List[1.0f32, 2.5f32, -3.0f32, 0.1f32])
+    let y = onnx.floats(List[2, 2], List[10.0f32, 20.0f32, 30.0f32, 0.2f32])
+    let out = model.run(List[("y", y), ("x", x)], List["shape", "sum"])?
+    print("{out[0].kind} {out[0].shape} {out[0].to_ints()}")
+    print("{out[1].kind} {out[1].shape} {out[1].to_floats()}")
+    let none = onnx.floats(List[0, 2], List.new())
+    let empty = model.run(List[("x", none), ("y", none)], List["sum"])?
+    print(empty[0].shape)
+
+    let one = pair(1.0f32, 2.0f32)
+    fails("a wrong name", model.run(List[("x", one), ("z", one)], List["sum"]))
+    fails("a missing input", model.run(List[("x", one)], List["sum"]))
+    fails("a wrong output", model.run(List[("x", one), ("y", one)], List["product"]))
+    fails("a wrong type", model.run(List[("x", one), ("y", onnx.ints(List[1, 2], List[1, 2]))], List["sum"]))
+    fails("a wrong shape", model.run(List[("x", one), ("y", onnx.floats(List[1, 3], List[1.0f32, 2.0f32, 3.0f32]))], List["sum"]))
+    said("too little data", model.run(List[("x", one), ("y", onnx.floats(List[2, 2], List[1.0f32]))], List["sum"]))
+    said("a negative shape", model.run(List[("x", one), ("y", onnx.floats(List[-1, 2], List[1.0f32, 2.0f32]))], List["sum"]))
+    said("a huge shape", model.run(List[("x", one), ("y", onnx.floats(List[4611686018427387904, 4], List.new()))], List["sum"]))
+    said("an unknown type", model.run(List[("x", one), ("y", onnx.Tensor(99, List[1], one_byte()))], List["sum"]))
+    let deep: List[i64] = List.filled(1, 33)
+    said("33 dimensions", model.run(List[("x", one), ("y", onnx.floats(deep, List[1.0f32]))], List["sum"]))
+    said("an empty name", model.run(List[("", one)], List["sum"]))
+    let texts = onnx.open("tests/data/text.onnx", 1)?
+    let (words, _) = texts.ports()?
+    print(words[0].kind)
+    said("text", texts.run(List[("t", onnx.Tensor(8, List[1], one_byte()))], List["same"]))
+    said("a number that names nothing", onnx.Model(12345, Mutex.new(onnx.Closer(12345))).ports())
+
+    // Tasks share one model; it is still there when this one has let go of it.
+    let mut tasks: List[Task[i32]] = List.new()
+    {
+        let shared = onnx.open("tests/data/add.onnx", 1)?
+        for k in 0..8 {
+            let mine = shared.copy()
+            tasks.push(spawn(|| -> i32 {
+                let mut wrong = 0
+                for i in 0..200 {
+                    let a = (k * 1000 + i) as f32
+                    let r = mine.run(List[("x", pair(a, 1.0f32)), ("y", pair(0.5f32, a))], List["sum"]).unwrap()
+                    if r[0].to_floats() != List[a + 0.5f32, a + 1.0f32] { wrong += 1 }
+                }
+                wrong
+            }))
+        }
+    }
+    let mut wrong = 0
+    for t in tasks { wrong += t.join() }
+    print("8 tasks, 200 runs each, {wrong} wrong")
+    Ok(())
+}
