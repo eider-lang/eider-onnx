@@ -16,7 +16,7 @@
 
 ## Get started
 
-You need [Eider](https://github.com/eider-lang/eider-lang#get-started) 0.12, a C compiler, and ONNX Runtime 1.16 or later from
+You need [Eider](https://github.com/eider-lang/eider-lang#get-started) 0.13, a C compiler, and ONNX Runtime 1.16 or later from
 [its releases](https://github.com/microsoft/onnxruntime/releases).
 
 Eider does not compile a package's C code, so build that first, in a checkout of this repository:
@@ -28,7 +28,7 @@ sh scripts/build.sh      # makes target/libeider_onnx.a
 Then add the package to your project, and tell the linker where that file is:
 
 ```sh
-eider add onnx --git https://github.com/eider-lang/eider-onnx.git --version 0.12.0
+eider add onnx --git https://github.com/eider-lang/eider-onnx.git --version 0.13.0
 export EIDER_CFLAGS="-L/path/to/eider-onnx/target"
 ```
 
