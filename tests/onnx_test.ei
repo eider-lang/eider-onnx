@@ -1,5 +1,4 @@
 // Needs ONNXRUNTIME, the path of ONNX Runtime's shared library (scripts/test.sh).
-import core.sys
 import onnx
 import std.env
 import std.utf8
@@ -28,7 +27,7 @@ fn main() -> Result[(), String] uses io, fs, ffi, threads {
     said("too early", onnx.open("tests/data/add.onnx", 1))
     fails("no library", onnx.load("tests/data/none.so"))
     fails("not a library", onnx.load("tests/data/add.onnx"))
-    let library = utf8.lossy(env.get(sys.lit("ONNXRUNTIME")).unwrap())
+    let library = utf8.lossy(env.get("ONNXRUNTIME".bytes()).unwrap())
     onnx.load(library)?
     onnx.load(library)?
     said("another library", onnx.load("libother.so"))
